@@ -12,9 +12,7 @@ import json
 import logging
 import subprocess
 import sys
-from datetime import datetime
-from pathlib import Path
-
+import time
 import httpx
 import imageio_ffmpeg
 import uvicorn
@@ -107,8 +105,9 @@ class MeetAgent:
         # Audio output buffer — accumulate PCM chunks, send as MP3 when done
         self._audio_buffer = bytearray()
 
-        # Echo prevention: mute input while bot is speaking
+        # Echo prevention: mute input while bot is speaking + cooldown after
         self._speaking = False
+        self._last_speech_end: float = 0.0  # timestamp when bot finished speaking
 
         # Recording state (starts recording by default)
         self._recording = True
@@ -174,8 +173,9 @@ class MeetAgent:
                             chunks += 1
                             total_bytes += len(pcm)
 
-                            # Skip input until admitted + echo prevention
-                            if self._admitted and not self._speaking:
+                            # Skip input until admitted + echo prevention + cooldown
+                            echo_cooldown = time.time() - self._last_speech_end < 1.5
+                            if self._admitted and not self._speaking and not echo_cooldown:
                                 await self.pipeline.send_audio(pcm)
 
                             if chunks % 100 == 1:
@@ -244,18 +244,22 @@ class MeetAgent:
 
                 # Unmute after playback + extra buffer to avoid echo
                 # (Recall sends bot's own audio back, causing double replies)
-                unmute_delay = min(duration + 2.5, 30.0)
+                unmute_delay = min(duration + 1.5, 30.0)
                 async def _unmute(delay=unmute_delay):
                     await asyncio.sleep(delay)
-                    # Clear OpenAI input buffer to discard echo that arrived while speaking
+                    # Clear OpenAI input buffer to discard echo
                     await self.pipeline.cancel_input_audio()
                     self._speaking = False
+                    self._last_speech_end = time.time()
+                    logger.info("Unmuted after %.1fs (echo cooldown started)", delay)
                 asyncio.create_task(_unmute())
             except Exception:
                 logger.exception("Failed to send audio")
                 self._speaking = False
+                self._last_speech_end = time.time()
         else:
             self._speaking = False
+            self._last_speech_end = time.time()
 
         # Send text to chat
         if self.bot_id and text:
@@ -394,10 +398,12 @@ class MeetAgent:
                 "стоп запись", "хватит снимать", "останови запись",
                 "закончи запись", "прекрати запись",
             ]):
-                # Do NOT call recall.pause_recording() — it kills the audio
-                # WebSocket stream and makes the bot deaf. Just set the local flag.
-                self._recording = False
-                logger.info("Recording STOPPED (local flag only — audio stream preserved)")
+                try:
+                    await self.recall.pause_recording(self.bot_id)
+                    self._recording = False
+                    logger.info("Recording STOPPED (real pause via Recall API)")
+                except Exception:
+                    logger.exception("Failed to pause recording")
 
         if should_leave(text):
             logger.info("Leave command detected!")
@@ -408,18 +414,16 @@ class MeetAgent:
             asyncio.create_task(self.pipeline.cancel_response())
             self._leave_event.set()
 
-    # ── recording download ─────────────────────────────────────
+    # ── recording ──────────────────────────────────────────────
 
-    async def _download_recording(self) -> None:
-        """Download the meeting recording to local folder."""
-        recordings_dir = Path(r"C:\Users\RedmiBook\Desktop\ai_recordings")
-        recordings_dir.mkdir(exist_ok=True)
-
-        # Recall needs time to process the recording
-        for wait in range(12):
+    async def _print_recording_link(self) -> None:
+        """Wait for Recall to process the recording, then print download URL."""
+        if not self.bot_id:
+            return
+        for attempt in range(12):
             try:
                 await asyncio.sleep(15)
-                logger.info("Checking for recording... (attempt %d/12)", wait + 1)
+                logger.info("Checking for recording... (attempt %d/12)", attempt + 1)
                 bot_info = await self.recall.get_bot(self.bot_id)
 
                 if not bot_info.recordings:
@@ -435,27 +439,17 @@ class MeetAgent:
                         .get("data", {})
                         .get("download_url", "")
                     )
-                    if not dl_url:
-                        continue
-
-                    # Download the file
-                    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-                    filename = f"meeting_{timestamp}.mp4"
-                    filepath = recordings_dir / filename
-
-                    logger.info("Downloading recording...")
-                    async with httpx.AsyncClient(timeout=120.0) as client:
-                        resp = await client.get(dl_url)
-                        resp.raise_for_status()
-                        filepath.write_bytes(resp.content)
-
-                    size_mb = filepath.stat().st_size / (1024 * 1024)
-                    logger.info("Recording saved: %s (%.1f MB)", filepath, size_mb)
-                    print(f"\nRecording saved: {filepath} ({size_mb:.1f} MB)\n")
-                    return
-
+                    if dl_url:
+                        print(f"\n{'='*50}")
+                        print(f"  RECORDING READY")
+                        print(f"  {dl_url}")
+                        print(f"{'='*50}\n")
+                        logger.info("Recording URL: %s", dl_url[:100])
+                        return
             except Exception as e:
-                logger.warning("Recording download attempt %d failed: %s", wait + 1, e)
+                logger.warning("Recording check attempt %d failed: %s", attempt + 1, e)
+
+        logger.info("Recording not ready yet — check Recall dashboard later")
 
         logger.info("Recording not ready yet — check Recall dashboard later")
 
@@ -591,9 +585,9 @@ class MeetAgent:
                     pass
             await self.pipeline.close()
 
-            # Download recording locally
+            # Print recording link from Recall AI
             if self.bot_id:
-                await self._download_recording()
+                await self._print_recording_link()
 
             await self.recall.close()
             if tunnel:
