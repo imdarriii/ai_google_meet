@@ -119,6 +119,9 @@ class MeetAgent:
         # Block all callbacks during leave sequence
         self._leaving = False
 
+        # Chat polling: track already-seen message IDs
+        self._seen_chat_ids: set[str] = set()
+
         self._app = FastAPI(title="Meet Agent")
         self._setup_routes()
 
@@ -132,6 +135,7 @@ class MeetAgent:
         @self._app.post("/webhook/chat")
         async def chat_webhook(request: Request):
             body = await request.json()
+            logger.info(">>> Chat webhook received: %s", str(body)[:300])
             asyncio.create_task(self._handle_chat_webhook(body))
             return {"status": "ok"}
 
@@ -238,9 +242,13 @@ class MeetAgent:
                 duration = len(pcm) / (24000 * 2)
                 logger.info("Audio sent: %d KB PCM → MP3 (%.1fs)", len(pcm) // 1024, duration)
 
-                # Unmute after playback + buffer
-                async def _unmute():
-                    await asyncio.sleep(duration + 1.0)
+                # Unmute after playback + extra buffer to avoid echo
+                # (Recall sends bot's own audio back, causing double replies)
+                unmute_delay = min(duration + 2.5, 30.0)
+                async def _unmute(delay=unmute_delay):
+                    await asyncio.sleep(delay)
+                    # Clear OpenAI input buffer to discard echo that arrived while speaking
+                    await self.pipeline.cancel_input_audio()
                     self._speaking = False
                 asyncio.create_task(_unmute())
             except Exception:
@@ -262,28 +270,103 @@ class MeetAgent:
         try:
             event = body.get("event", "")
             if event != "participant_events.chat_message":
+                logger.info("Chat webhook: ignoring event '%s'", event)
                 return
 
-            data = body.get("data", {})
-            participant = data.get("participant", {})
+            # Recall payload: body["data"]["data"]["participant"] and body["data"]["data"]["data"]["text"]
+            outer_data = body.get("data", {})
+            inner_data = outer_data.get("data", {})
+            participant = inner_data.get("participant", {})
             sender_name = participant.get("name", "Unknown")
-            chat_data = data.get("data", {})
-            text = chat_data.get("text", "")
+            chat_content = inner_data.get("data", {})
+            text = chat_content.get("text", "")
 
             if not text:
                 return
 
-            logger.info("Chat from %s: %s", sender_name, text[:100])
+            await self._reply_to_chat(sender_name, text)
+        except Exception:
+            logger.exception("Failed to handle chat webhook")
 
-            # Get text-only reply from OpenAI
+    async def _reply_to_chat(self, sender_name: str, text: str) -> None:
+        """Generate a text-only reply to a chat message and send it."""
+        if self._leaving:
+            return
+
+        # Deduplicate: use sender+text as key
+        dedup_key = f"{sender_name}:{text}"
+        if dedup_key in self._seen_chat_ids:
+            return
+        self._seen_chat_ids.add(dedup_key)
+
+        logger.info("Chat from %s: %s", sender_name, text[:100])
+
+        try:
             reply = await self.pipeline.chat_reply(text)
             logger.info("Chat reply: %s", reply[:100])
 
             if self.bot_id and reply:
-                await self.recall.send_chat_message(self.bot_id, reply)
-                logger.info("Chat sent (text-only): %s", reply[:80])
+                formatted = f"Re: {text[:80]} — {reply}"
+                await self.recall.send_chat_message(self.bot_id, formatted)
+                logger.info("Chat sent (text-only): %s", formatted[:120])
         except Exception:
-            logger.exception("Failed to handle chat webhook")
+            logger.exception("Failed to reply to chat")
+
+    async def _poll_chat_messages(self) -> None:
+        """Poll Recall API for new chat messages as a fallback if webhooks fail."""
+        logger.info("Chat polling started (every 3s)")
+        first_poll = True
+        while not self._leaving and self.bot_id:
+            try:
+                raw = await self.recall.get_chat_messages(self.bot_id)
+
+                # Handle both list and paginated {"results": [...]} formats
+                if isinstance(raw, dict):
+                    messages = raw.get("results", [])
+                else:
+                    messages = raw
+
+                if first_poll:
+                    logger.info("Chat poll response type=%s, count=%d", type(raw).__name__, len(messages))
+                    # Mark existing messages as seen on first poll (don't reply to old ones)
+                    for msg in messages:
+                        msg_id = str(msg.get("id", id(msg)))
+                        self._seen_chat_ids.add(msg_id)
+                        # Also add dedup key
+                        sender = msg.get("sender", msg.get("participant", {}))
+                        sender_name = sender.get("name", "Unknown")
+                        text = msg.get("text", msg.get("message", ""))
+                        if text:
+                            self._seen_chat_ids.add(f"{sender_name}:{text}")
+                    first_poll = False
+                else:
+                    for msg in messages:
+                        msg_id = str(msg.get("id", id(msg)))
+                        if msg_id in self._seen_chat_ids:
+                            continue
+                        self._seen_chat_ids.add(msg_id)
+
+                        sender = msg.get("sender", msg.get("participant", {}))
+                        sender_name = sender.get("name", "Unknown")
+                        text = msg.get("text", msg.get("message", ""))
+
+                        # Skip bot's own messages
+                        is_bot = sender.get("is_bot", False)
+                        if is_bot or not text:
+                            continue
+
+                        logger.info("Chat poll found: %s: %s", sender_name, text[:100])
+                        asyncio.create_task(self._reply_to_chat(sender_name, text))
+            except httpx.HTTPStatusError as e:
+                if first_poll:
+                    logger.warning("Chat poll endpoint error: %s (polling disabled)", e)
+                    return
+            except Exception:
+                if first_poll:
+                    logger.warning("Chat poll failed — endpoint may not exist")
+                    return
+
+            await asyncio.sleep(3)
 
     async def _on_search_result(self, results: str) -> None:
         """Send search results with URLs to chat."""
@@ -303,13 +386,18 @@ class MeetAgent:
 
         # Stop recording command (does NOT mean leave)
         if self._recording and self.bot_id:
-            if any(p in lower for p in ["stop recording", "стоп запись", "хватит снимать", "останови запись"]):
-                try:
-                    await self.recall.pause_recording(self.bot_id)
-                    self._recording = False
-                    logger.info("Recording STOPPED")
-                except Exception:
-                    logger.exception("Failed to stop recording")
+            if any(p in lower for p in [
+                "stop recording", "stop the recording", "stop record",
+                "finish recording", "finish the recording",
+                "end recording", "end the recording",
+                "pause recording", "pause the recording",
+                "стоп запись", "хватит снимать", "останови запись",
+                "закончи запись", "прекрати запись",
+            ]):
+                # Do NOT call recall.pause_recording() — it kills the audio
+                # WebSocket stream and makes the bot deaf. Just set the local flag.
+                self._recording = False
+                logger.info("Recording STOPPED (local flag only — audio stream preserved)")
 
         if should_leave(text):
             logger.info("Leave command detected!")
@@ -457,9 +545,15 @@ class MeetAgent:
                     pass
                 await asyncio.sleep(1)
 
-            # 4c. Greet and notify about recording
+            # 4c. Start chat polling (fallback if webhook doesn't deliver)
+            chat_poll_task = asyncio.create_task(self._poll_chat_messages())
+
+            # 4d. Mute input, greet, then unmute after greeting plays
+            self._speaking = True  # block audio input during greeting
             await asyncio.sleep(3)
             await self.pipeline.send_greeting()
+            await asyncio.sleep(6)  # wait for greeting to finish playing
+            self._speaking = False  # now start listening
 
             # 5. Wait until told to leave (or Ctrl+C)
             await self._leave_event.wait()
@@ -480,6 +574,7 @@ class MeetAgent:
             except Exception:
                 pass
 
+            chat_poll_task.cancel()
             try:
                 await self.recall.leave_call(self.bot_id)
             except Exception:

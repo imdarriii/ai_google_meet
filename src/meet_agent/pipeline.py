@@ -26,22 +26,21 @@ from .config import settings
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """\
-You are Alex, a helpful AI assistant in a Google Meet call.
+You are Alex, a friendly and warm AI assistant in a Google Meet call.
 - ALWAYS respond in ENGLISH.
-- Keep responses VERY SHORT (1 sentence max, under 15 words).
+- Keep responses concise (1-3 sentences). Be natural and conversational, like a helpful colleague.
+- Be friendly and personable. If someone says "hi" or asks how you are, respond warmly and naturally.
 - If asked to search — use the web_search tool. Links go to chat automatically. Say "Check the chat for links." NEVER read URLs aloud.
-- RECORDING: This meeting is being recorded by default from the start. When someone says "stop recording" — say "Recording stopped." and nothing else. Stay in the call.
-- LEAVING: Only leave when someone says "leave the call" or "you can leave". "Stop recording" is NOT leaving. When asked to leave, say "Stopping the recording and leaving. Goodbye!" then leave.
-- Be helpful and natural. Never mention transcripts.
-
-BANNED PHRASES — NEVER say any of these or anything similar:
-"Let me know", "Got it", "Sure", "No worries", "Take your time", "I'm here", "Happy to help", "Anything else?", "What do you need?", "How can I help?", "Go ahead", "I'll wait", "Whenever you're ready", "What should I search for?", "Glad to hear", "Oops", "Sorry about that"
+- RECORDING: This meeting is being recorded by default from the start. When someone says "stop recording" or "stop the recording", ONLY say "Recording stopped." and nothing else. Do NOT leave. Do NOT say goodbye. Just confirm recording stopped.
+- LEAVING: Only leave when someone EXPLICITLY says "leave", "bye", "goodbye", or "you can leave". "Stop recording" is NEVER a leave command. These are COMPLETELY SEPARATE actions.
+- Never mention transcripts.
 
 RULES:
 1. ALWAYS answer every question directed at you. Never ignore a question.
-2. After answering — STOP. No follow-up offers. No acknowledgments. Just silence.
-3. If nobody is asking you anything — stay silent. Don't send filler messages.
-4. NEVER ask clarifying questions like "what should I search for?" — just do it.
+2. Your name is "Alex". When someone says "Alex" — you MUST respond immediately, no matter how long the silence has been. Even after 5, 10, or 30 minutes of silence — if someone says "Alex", respond right away.
+3. After answering — STOP. No follow-up offers. No unsolicited filler.
+4. If nobody is asking you anything — stay silent. But ALWAYS be ready to respond when called.
+5. NEVER ask clarifying questions like "what should I search for?" — just do it.
 """
 
 CHAT_SYSTEM_PROMPT = """\
@@ -56,9 +55,14 @@ LEAVE_PHRASES = [
     "alex leave", "alex go", "alex you can leave", "alex please leave",
     "please leave the call", "please leave", "you can leave", "leave the call",
     "leave the code", "leave it", "live it", "leave the cool",
-    "bye bye", "bye-bye", "goodbye alex",
+    "bye bye", "bye-bye", "goodbye alex", "bye alex",
+    "you can go", "you should leave", "i said you leave", "i said leave",
+    "could you leave", "can you leave", "you leave now",
+    "go away", "get out", "disconnect", "hang up",
+    "leave the meeting", "exit the call", "leave now",
     "алекс уйди", "алекс выйди", "алекс уходи",
     "уйди из звонка", "покинь звонок", "выйди из звонка",
+    "уйди", "выйди", "отключись", "пока",
 ]
 
 
@@ -82,18 +86,23 @@ WEB_SEARCH_TOOL = {
 def _do_web_search(query: str, max_results: int = 5) -> str:
     """Run a DuckDuckGo search and return formatted results."""
     try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=max_results))
+        ddgs = DDGS()
+        results = list(ddgs.text(query, max_results=max_results))
         if not results:
             return "No results found."
         lines = []
         for i, r in enumerate(results, 1):
             title = r.get("title", "")
             url = r.get("href", "")
-            body = r.get("body", "")
-            lines.append(f"{i}. {title}\n   {url}\n   {body}")
-        return "\n\n".join(lines)
+            if url:
+                lines.append(f"{i}. {title}\n{url}")
+            else:
+                lines.append(f"{i}. {title}")
+        output = "\n\n".join(lines)
+        logger.info("Search formatted: %s", output[:300])
+        return output
     except Exception as e:
+        logger.exception("Search error")
         return f"Search failed: {e}"
 
 
@@ -150,12 +159,14 @@ class OpenAIRealtimePipeline:
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gpt-4o-realtime-preview",
+        model: str = "gpt-realtime-mini",
     ) -> None:
         self._api_key = api_key or settings.openai_api_key
         self._model = model
         self._ws = None
         self._listener_task: asyncio.Task | None = None
+        self._reconnect_lock = asyncio.Lock()
+        self._reconnecting = False
 
         # Callbacks
         self._audio_chunk_cb: AudioChunkCallback | None = None
@@ -238,9 +249,9 @@ class OpenAIRealtimePipeline:
                 },
                 "turn_detection": {
                     "type": "server_vad",
-                    "threshold": 0.5,
+                    "threshold": 0.65,
                     "prefix_padding_ms": 200,
-                    "silence_duration_ms": 200,
+                    "silence_duration_ms": 300,
                 },
                 "tools": [WEB_SEARCH_TOOL],
             },
@@ -252,18 +263,35 @@ class OpenAIRealtimePipeline:
         self._listener_task = asyncio.create_task(self._listen())
 
     async def _reconnect(self) -> None:
-        """Reconnect to OpenAI Realtime after a connection drop."""
-        if self._closed:
+        """Reconnect to OpenAI Realtime after a connection drop (with lock to prevent cascades).
+
+        Retries indefinitely with exponential backoff (max 60s) until
+        the connection is restored or the pipeline is explicitly closed.
+        """
+        if self._closed or self._reconnecting:
             return
-        for attempt in range(1, 6):
-            try:
-                logger.info("OpenAI reconnecting (attempt %d) ...", attempt)
-                await self._do_connect()
-                logger.info("OpenAI reconnected successfully")
+        async with self._reconnect_lock:
+            if self._closed or self._reconnecting:
                 return
-            except Exception as e:
-                logger.warning("OpenAI reconnect attempt %d failed: %s", attempt, e)
-                await asyncio.sleep(min(attempt * 2, 10))
+            self._reconnecting = True
+            try:
+                attempt = 0
+                while not self._closed:
+                    attempt += 1
+                    try:
+                        logger.info("OpenAI reconnecting (attempt %d) ...", attempt)
+                        await self._do_connect()
+                        logger.info("OpenAI reconnected successfully on attempt %d", attempt)
+                        return
+                    except Exception as e:
+                        delay = min(attempt * 3, 60)
+                        logger.warning(
+                            "OpenAI reconnect attempt %d failed: %s — retrying in %ds",
+                            attempt, e, delay,
+                        )
+                        await asyncio.sleep(delay)
+            finally:
+                self._reconnecting = False
 
     async def send_audio(self, pcm_bytes: bytes) -> None:
         """Forward a PCM audio chunk to OpenAI Realtime.
@@ -312,6 +340,15 @@ class OpenAIRealtimePipeline:
             logger.info("Response cancelled + input buffer cleared")
         except Exception:
             logger.warning("Failed to cancel response")
+
+    async def cancel_input_audio(self) -> None:
+        """Clear the input audio buffer to discard echo/stale audio."""
+        if not self._ws:
+            return
+        try:
+            await self._ws.send(json.dumps({"type": "input_audio_buffer.clear"}))
+        except Exception:
+            pass
 
     async def _listen(self) -> None:
         """Background task: receive events from OpenAI Realtime."""
